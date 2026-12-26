@@ -49,12 +49,21 @@ class TrackService : Service() {
         workerThread = HandlerThread("wifi-usage-worker").apply { start() }
         worker = Handler(workerThread.looper)
 
-        createChannels()
-        val notif = buildNotification("جارٍ المتابعة…", "بيحسب استهلاك الواي فاي لكل شبكة", 0, false)
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        try {
+            createChannels()
+            val notif = buildNotification("جارٍ المتابعة…", "بيحسب استهلاك الواي فاي لكل شبكة", 0, false)
+            if (Build.VERSION.SDK_INT >= 29) {
+                try {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                } catch (_: Throwable) {
+                    startForeground(NOTIF_ID, notif)
+                }
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (_: Throwable) {
+            stopSelf()
+            return
         }
 
         try {
@@ -62,39 +71,42 @@ class TrackService : Service() {
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .build()
             getSystemService(ConnectivityManager::class.java)?.registerNetworkCallback(req, callback)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         mainHandler.post(loop)
     }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-        worker.post { tick() }
+        if (::worker.isInitialized) worker.post { tick() }
         return START_STICKY
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        worker.removeCallbacksAndMessages(null)
+        if (::worker.isInitialized) worker.removeCallbacksAndMessages(null)
         try {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
-        workerThread.quitSafely()
+        if (::workerThread.isInitialized) workerThread.quitSafely()
         super.onDestroy()
     }
 
     private fun createChannels() {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.createNotificationChannel(
-            NotificationChannel(CH_TRACK, "متابعة استهلاك الواي فاي", NotificationManager.IMPORTANCE_LOW).apply {
-                setShowBadge(false)
-            }
-        )
-        nm.createNotificationChannel(
-            NotificationChannel(CH_ALERT, "تنبيهات الباقة", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "تنبيه عند الاقتراب من حد باقة الواي فاي"
-            }
-        )
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            nm.createNotificationChannel(
+                NotificationChannel(CH_TRACK, "متابعة استهلاك الواي فاي", NotificationManager.IMPORTANCE_LOW).apply {
+                    setShowBadge(false)
+                }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(CH_ALERT, "تنبيهات الباقة", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "تنبيه عند الاقتراب من حد باقة الواي فاي"
+                }
+            )
+        } catch (_: Throwable) {
+        }
     }
 
     private fun contentIntent(): PendingIntent {

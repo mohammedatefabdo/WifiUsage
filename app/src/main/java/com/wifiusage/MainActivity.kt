@@ -92,50 +92,140 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashHandler()
         super.onCreate(savedInstanceState)
-        p = Ui.resolvePalette(this)
-        applySystemBars()
 
-        rootLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setBackgroundColor(p.bg)
-        }
-        contentContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        }
-        navBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(p.navBg)
-            elevation = Ui.dpf(this@MainActivity, 8f)
-        }
+        try {
+            p = Ui.resolvePalette(this)
+            rootLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                setBackgroundColor(p.bg)
+            }
+            contentContainer = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                )
+            }
+            navBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setBackgroundColor(p.navBg)
+                elevation = Ui.dpf(this@MainActivity, 8f)
+            }
 
-        rootLayout.addView(contentContainer)
-        rootLayout.addView(navBar)
-        setContentView(rootLayout)
+            rootLayout.addView(contentContainer)
+            rootLayout.addView(navBar)
+            setContentView(rootLayout)
+            window.decorView.post { applySystemBars() }
 
-        requestInitialRuntimePermissions()
+            val lastCrash = getSharedPreferences("crash", MODE_PRIVATE).getString("trace", null)
+            if (lastCrash.isNullOrBlank()) {
+                requestInitialRuntimePermissions()
+            }
+        } catch (t: Throwable) {
+            showEmergencyError(t)
+        }
+    }
+
+    private fun installCrashHandler() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val trace = android.util.Log.getStackTraceString(throwable)
+                getSharedPreferences("crash", MODE_PRIVATE).edit()
+                    .putString("trace", trace.take(4000))
+                    .commit()
+            } catch (_: Throwable) {
+            }
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun showEmergencyError(t: Throwable) {
+        val trace = android.util.Log.getStackTraceString(t)
+        showSavedCrashScreen(trace)
+    }
+
+    private fun showSavedCrashScreen(trace: String) {
+        try {
+            val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B1220")) }
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                setPadding(48, 72, 48, 72)
+            }
+            box.addView(TextView(this).apply {
+                text = "حدث خطأ غير متوقع"
+                textSize = 20f
+                setTextColor(Color.parseColor("#F87171"))
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            box.addView(TextView(this).apply {
+                text = "انسخ الرسالة دي وابعتها عشان نصلحها فوراً:"
+                textSize = 14f
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setPadding(0, 12, 0, 20)
+            })
+            box.addView(TextView(this).apply {
+                text = trace
+                textSize = 11f
+                setTextColor(Color.parseColor("#E2E8F0"))
+                setTextIsSelectable(true)
+                setBackgroundColor(Color.parseColor("#1E293B"))
+                setPadding(24, 24, 24, 24)
+            })
+            box.addView(Button(this).apply {
+                text = "نسخ تفاصيل الخطأ"
+                setOnClickListener {
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("WifiUsage Error", trace))
+                    Toast.makeText(this@MainActivity, "تم النسخ", Toast.LENGTH_SHORT).show()
+                }
+            })
+            box.addView(Button(this).apply {
+                text = "مسح ومحاولة التشغيل تاني"
+                setOnClickListener {
+                    getSharedPreferences("crash", MODE_PRIVATE).edit().remove("trace").apply()
+                    recreate()
+                }
+            })
+            scroll.addView(box)
+            setContentView(scroll)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        p = Ui.resolvePalette(this)
-        applySystemBars()
-        rootLayout.setBackgroundColor(p.bg)
+        val lastCrash = getSharedPreferences("crash", MODE_PRIVATE).getString("trace", null)
+        if (!lastCrash.isNullOrBlank()) {
+            showSavedCrashScreen(lastCrash)
+            return
+        }
+        refreshUi()
+    }
 
-        if (hasAllRequiredPermissions()) {
-            ensureServiceRunning()
-            navBar.visibility = View.VISIBLE
-            renderNavBar()
-            renderCurrentTab()
-            lastRxTotal = -1L
-            uiHandler.removeCallbacks(speedTicker)
-            uiHandler.post(speedTicker)
-        } else {
-            navBar.visibility = View.GONE
-            renderOnboarding()
+    private fun refreshUi() {
+        try {
+            if (!::rootLayout.isInitialized) return
+            p = Ui.resolvePalette(this)
+            rootLayout.setBackgroundColor(p.bg)
+            window.decorView.post { applySystemBars() }
+
+            if (hasAllRequiredPermissions()) {
+                ensureServiceRunning()
+                navBar.visibility = View.VISIBLE
+                renderNavBar()
+                renderCurrentTab()
+                lastRxTotal = -1L
+                uiHandler.removeCallbacks(speedTicker)
+                uiHandler.post(speedTicker)
+            } else {
+                navBar.visibility = View.GONE
+                renderOnboarding()
+            }
+        } catch (t: Throwable) {
+            showEmergencyError(t)
         }
     }
 
@@ -151,12 +241,13 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        onResume()
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        refreshUi()
     }
 
     @Deprecated("back")
     override fun onBackPressed() {
-        if (currentTab != 0 && hasAllRequiredPermissions()) {
+        if (::rootLayout.isInitialized && currentTab != 0 && hasAllRequiredPermissions()) {
             currentTab = 0
             renderNavBar()
             renderCurrentTab()
@@ -166,33 +257,39 @@ class MainActivity : Activity() {
     }
 
     private fun applySystemBars() {
-        window.statusBarColor = p.bg
-        window.navigationBarColor = p.navBg
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.insetsController?.let { c ->
-                val flag = if (!p.isDark) WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS else 0
-                c.setSystemBarsAppearance(flag, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS)
-                val nFlag = if (!p.isDark) WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS else 0
-                c.setSystemBarsAppearance(nFlag, WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+        try {
+            window.statusBarColor = p.bg
+            window.navigationBarColor = p.navBg
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.insetsController?.let { c ->
+                    val flag = if (!p.isDark) WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS else 0
+                    c.setSystemBarsAppearance(flag, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS)
+                    val nFlag = if (!p.isDark) WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS else 0
+                    c.setSystemBarsAppearance(nFlag, WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                var vis = window.decorView.systemUiVisibility
+                @Suppress("DEPRECATION")
+                vis = if (!p.isDark) vis or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else vis and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = vis
             }
-        } else {
-            @Suppress("DEPRECATION")
-            var vis = window.decorView.systemUiVisibility
-            @Suppress("DEPRECATION")
-            vis = if (!p.isDark) vis or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else vis and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = vis
+        } catch (_: Throwable) {
         }
     }
 
     private fun requestInitialRuntimePermissions() {
-        val wanted = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        )
-        if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
-        val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+        try {
+            val wanted = mutableListOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+            if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+            val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun hasLocationPermission(): Boolean =
@@ -385,9 +482,14 @@ class MainActivity : Activity() {
             background = Ui.heroGradient(this@MainActivity, 26f)
             setPadding(Ui.dp(this@MainActivity, 24), Ui.dp(this@MainActivity, 28), Ui.dp(this@MainActivity, 24), Ui.dp(this@MainActivity, 26))
         }
-        hero.addView(ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher_round)
+        hero.addView(FrameLayout(this).apply {
+            background = Ui.heroGradient(this@MainActivity, 999f)
+            elevation = Ui.dpf(this@MainActivity, 6f)
             layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 76), Ui.dp(this@MainActivity, 76))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_launcher_foreground)
+                layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            })
         })
         hero.addView(Ui.vSpace(this, 14))
         hero.addView(Ui.label(this, "استهلاك الواي فاي", 24f, Color.WHITE, bold = true).apply {
@@ -1474,13 +1576,17 @@ class MainActivity : Activity() {
 
         // 5. About Card
         val about = card(16, 20f).apply { gravity = Gravity.CENTER }
-        about.addView(ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher_round)
+        about.addView(FrameLayout(this).apply {
+            background = Ui.heroGradient(this@MainActivity, 999f)
             layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 52), Ui.dp(this@MainActivity, 52))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_launcher_foreground)
+                layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            })
         })
         about.addView(Ui.vSpace(this, 8))
         about.addView(Ui.label(this, "استهلاك الواي فاي", 15f, p.textPrimary, bold = true))
-        about.addView(Ui.label(this, Format.ltr("Version 2.0 (Build 3)"), 12f, p.textSecondary))
+        about.addView(Ui.label(this, Format.ltr("Version 2.1 (Build 4)"), 12f, p.textSecondary))
         body.addView(about)
 
         setContent(scroll)

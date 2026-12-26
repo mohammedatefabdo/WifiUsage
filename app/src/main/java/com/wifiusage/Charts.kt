@@ -70,6 +70,7 @@ class CircularGaugeView(ctx: Context) : View(ctx) {
         val w = width.toFloat()
         val h = height.toFloat()
         val size = min(w, h)
+        if (size <= 4f) return
         val stroke = size * 0.095f
         val pad = stroke * 0.7f
         val left = (w - size) / 2f + pad
@@ -176,7 +177,7 @@ class BarChartView(ctx: Context, private val p: Palette) : View(ctx) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (points.isEmpty()) return
+        if (width <= 0 || height <= 0 || points.isEmpty()) return
 
         val topPad = Ui.dpf(context, 24f)
         val bottomPad = Ui.dpf(context, 28f)
@@ -296,6 +297,7 @@ class GradientBarView(ctx: Context, private val trackColor: Int, private val sta
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
         val w = width.toFloat()
         val h = height.toFloat()
         val r = h / 2f
