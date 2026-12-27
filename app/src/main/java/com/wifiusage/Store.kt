@@ -118,7 +118,45 @@ object Store {
         prefs(c).edit().putBoolean(alertSentKey(key, cycleStart, pct), true).apply()
     }
 
+    /** Restart this network's cycle counter from now, without deleting history. */
+    fun resetCycle(c: Context, key: String) {
+        val today = LocalDate.now()
+        val base = JSONObject()
+        for ((uid, v) in getAppsForPeriod(c, key, today, today)) {
+            base.put(uid.toString(), JSONArray().put(v.rx).put(v.tx))
+        }
+        val edit = prefs(c).edit()
+            .putString("reset_date_$key", today.toString())
+            .putString("reset_base_$key", base.toString())
+            .putInt("day_$key", today.dayOfMonth)
+        for (pct in listOf(80, 95)) edit.remove(alertSentKey(key, today, pct))
+        edit.apply()
+    }
+
+    /** Per-app usage of the current cycle, honoring a manual reset. */
+    fun getCycleApps(c: Context, key: String, cycle: CycleInfo): Map<Int, RxTx> {
+        val today = LocalDate.now()
+        val apps = getAppsForPeriod(c, key, cycle.start, today)
+        val resetDate = prefs(c).getString("reset_date_$key", null)
+        if (resetDate != cycle.start.toString()) return apps
+        val base = runCatching { JSONObject(prefs(c).getString("reset_base_$key", "{}") ?: "{}") }
+            .getOrDefault(JSONObject())
+        return apps.mapValues { (uid, v) ->
+            val b = base.optJSONArray(uid.toString())
+            RxTx(
+                (v.rx - (b?.optLong(0) ?: 0L)).coerceAtLeast(0L),
+                (v.tx - (b?.optLong(1) ?: 0L)).coerceAtLeast(0L)
+            )
+        }
+    }
+
+    fun getCycleTotal(c: Context, key: String, cycle: CycleInfo): Long =
+        if (prefs(c).getString("reset_date_$key", null) == cycle.start.toString())
+            getCycleApps(c, key, cycle).values.sumOf { it.total }
+        else getTotalForPeriod(c, key, cycle.start, LocalDate.now())
+
     fun clearNetwork(c: Context, ssid: String) {
+        prefs(c).edit().remove("reset_date_$ssid").remove("reset_base_$ssid").apply()
         val all = data(c)
         all.remove(ssid)
         val rt = rxtxData(c)
@@ -235,7 +273,7 @@ object Store {
     /** Export readable CSV report of current network cycle usage. */
     fun buildCsvReport(c: Context, netKey: String, appNameFn: (Int) -> String): String {
         val cycle = Format.cycleInfo(renewalDay(c, netKey))
-        val apps = getAppsForPeriod(c, netKey, cycle.start, LocalDate.now())
+        val apps = getCycleApps(c, netKey, cycle)
             .entries.sortedByDescending { it.value.total }
         val sb = StringBuilder()
         sb.appendLine("WifiUsage Report - ${alias(c, netKey)}")

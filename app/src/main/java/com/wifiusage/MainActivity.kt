@@ -657,10 +657,10 @@ class MainActivity : Activity() {
             BarPoint(d, Format.dayShortAr(d), daily30Map[d] ?: 0L)
         }
         val weekBytes = chart7.sumOf { it.value }
-        val cycleBytes = Store.getTotalForPeriod(this, netKey, cycle.start, today)
+        val cycleBytes = Store.getCycleTotal(this, netKey, cycle)
         val prevCycleBytes = Store.getTotalForPeriod(this, netKey, cycle.prevStart, cycle.prevEnd)
 
-        val topApps = Store.getAppsForPeriod(this, netKey, cycle.start, today)
+        val topApps = Store.getCycleApps(this, netKey, cycle)
             .entries
             .map { AppUsageEntry(it.key, it.value.rx, it.value.tx) }
             .filter { it.total > 0L }
@@ -1190,6 +1190,10 @@ class MainActivity : Activity() {
         }
         body.addView(chipRow, Ui.lpMatchWrap(bottomDp = 12, ctx = this))
 
+        body.addView(Ui.button(this, "فلتر بالتاريخ (من - إلى)", p.card, p.primary, p, 12f, p.border, 9, 12, 13f) {
+            showDateFilter(this, netKey) { getAppMeta(it).label }
+        }, Ui.lpMatchWrap(bottomDp = 12, ctx = this))
+
         // Search input
         val searchBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1231,7 +1235,8 @@ class MainActivity : Activity() {
                 "prev" -> cycle.prevStart to cycle.prevEnd
                 else -> cycle.start to today
             }
-            val entries = Store.getAppsForPeriod(this, netKey, from, to)
+            val entries = (if (appsPeriod == "cycle") Store.getCycleApps(this, netKey, cycle)
+                else Store.getAppsForPeriod(this, netKey, from, to))
                 .entries
                 .map { AppUsageEntry(it.key, it.value.rx, it.value.tx) }
                 .filter { it.total > 0L }
@@ -1314,7 +1319,7 @@ class MainActivity : Activity() {
                     key = k,
                     displayName = Store.alias(this, k),
                     todayBytes = Store.getTotalForPeriod(this, k, today, today),
-                    cycleBytes = Store.getTotalForPeriod(this, k, cycle.start, today),
+                    cycleBytes = Store.getCycleTotal(this, k, cycle),
                     quotaGb = Store.quotaGb(this, k),
                     renewalDay = rDay,
                     isSystem = k == Store.SYSTEM_KEY
@@ -1403,6 +1408,15 @@ class MainActivity : Activity() {
                         })
                     }
                     c.addView(actions)
+                    c.addView(Ui.vSpace(this, 8))
+                    c.addView(Ui.button(this, "جددت الباقة (صفّر العداد)", p.accentSoft, p.primary, p, 12f, 0, 9, 12, 12.5f) {
+                        confirmDialog("تصفير العداد؟", "العد هيبدأ من دلوقتي لـ ${Format.ltr(ns.displayName)} والنهارده هيبقى يوم التجديد. السجل القديم مش هيتمسح.") {
+                            io.execute {
+                                Store.resetCycle(this, ns.key)
+                                uiHandler.post { if (currentTab == 2) renderNetworksTab() }
+                            }
+                        }
+                    }, Ui.lpMatchWrap(ctx = this))
                     listHolder.addView(c, Ui.lpMatchWrap(bottomDp = 12, ctx = this))
                 }
 
