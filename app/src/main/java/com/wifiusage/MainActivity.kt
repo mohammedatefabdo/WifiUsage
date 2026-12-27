@@ -447,7 +447,11 @@ class MainActivity : Activity() {
             pill.addView(icon)
             item.addView(pill)
             item.addView(Ui.vSpace(this, 3))
-            item.addView(Ui.label(this, label, 11.5f, if (active) p.primary else p.textSecondary, bold = active))
+            item.addView(
+                Ui.label(this, label, 11.5f, if (active) p.primary else p.textSecondary, bold = active)
+                    .apply { gravity = Gravity.CENTER_HORIZONTAL },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            )
             row.addView(item)
         }
         dividerWrapper.addView(row)
@@ -822,6 +826,12 @@ class MainActivity : Activity() {
         hero.addView(forecastPill)
         body.addView(hero, Ui.lpMatchWrap(bottomDp = 14, ctx = this))
 
+        val filterNet = Store.activeNet(this).let {
+            if (Store.networks(this).contains(it)) it else Store.SYSTEM_KEY
+        }
+        body.addView(dateFilterCard(this, p, filterNet) { getAppMeta(it).label },
+            Ui.lpMatchWrap(bottomDp = 14, ctx = this))
+
         // 3. Live Speed & Wi-Fi Signal Card
         val liveCard = card(14, 18f)
         val liveRow = LinearLayout(this).apply {
@@ -1189,10 +1199,6 @@ class MainActivity : Activity() {
             if (idx < periods.lastIndex) chipRow.addView(Ui.hSpace(this, 6))
         }
         body.addView(chipRow, Ui.lpMatchWrap(bottomDp = 12, ctx = this))
-
-        body.addView(Ui.button(this, "فلتر بالتاريخ (من - إلى)", p.card, p.primary, p, 12f, p.border, 9, 12, 13f) {
-            showDateFilter(this, netKey) { getAppMeta(it).label }
-        }, Ui.lpMatchWrap(bottomDp = 12, ctx = this))
 
         // Search input
         val searchBox = LinearLayout(this).apply {
