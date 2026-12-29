@@ -223,8 +223,8 @@ class TrackService : Service() {
         val today = LocalDate.now()
         val cycle = Format.cycleInfo(Store.renewalDay(this, netKey), today)
 
-        val todayBytes = Store.getTotalForPeriod(this, netKey, today, today)
-        val cycleBytes = Store.getTotalForPeriod(this, netKey, cycle.start, today)
+        val todayBytes = Store.getEffectiveTodayTotal(this, netKey, cycle, today)
+        val cycleBytes = Store.getEffectiveCycleTotal(this, netKey, cycle, today)
         val quotaGb = Store.quotaGb(this, netKey)
         val quotaBytes = (quotaGb * 1024.0 * 1024.0 * 1024.0).toLong()
         val pct = if (quotaBytes > 0L) ((cycleBytes * 100.0) / quotaBytes).toInt() else 0

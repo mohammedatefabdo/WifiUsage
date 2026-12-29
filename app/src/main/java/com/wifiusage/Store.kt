@@ -232,15 +232,133 @@ object Store {
         else sumTrackedApps(c, netKey, from, to).values.sumOf { it.total }
     }
 
-    /** Export readable CSV report of current network cycle usage. */
-    fun buildCsvReport(c: Context, netKey: String, appNameFn: (Int) -> String): String {
+    // -------------------------------------------------------------------------
+    // NON-DESTRUCTIVE CYCLE RESET (keeps full history intact for date filtering)
+    // -------------------------------------------------------------------------
+    fun isResetActiveForCycle(c: Context, netKey: String, cycle: CycleInfo): Boolean {
+        val savedCycle = prefs(c).getString("reset_cycle_$netKey", null) ?: return false
+        return savedCycle == cycle.start.toString()
+    }
+
+    fun resetTimestampMs(c: Context, netKey: String, cycle: CycleInfo): Long {
+        if (!isResetActiveForCycle(c, netKey, cycle)) return 0L
+        return prefs(c).getLong("reset_ts_$netKey", 0L)
+    }
+
+    @Synchronized
+    fun resetCycleCounter(c: Context, netKey: String, cycle: CycleInfo, today: LocalDate = LocalDate.now()) {
+        val rawCycleTotal = getTotalForPeriod(c, netKey, cycle.start, today)
+        val rawTodayTotal = getTotalForPeriod(c, netKey, today, today)
+        val rawApps = getAppsForPeriod(c, netKey, cycle.start, today)
+        val appsJson = JSONObject()
+        for ((uid, rt) in rawApps) {
+            appsJson.put(uid.toString(), JSONArray().put(rt.rx).put(rt.tx))
+        }
+        prefs(c).edit()
+            .putString("reset_cycle_$netKey", cycle.start.toString())
+            .putString("reset_date_$netKey", today.toString())
+            .putLong("reset_ts_$netKey", System.currentTimeMillis())
+            .putLong("reset_cycle_base_$netKey", rawCycleTotal)
+            .putLong("reset_today_base_$netKey", rawTodayTotal)
+            .putString("reset_apps_base_$netKey", appsJson.toString())
+            // Allow quota alerts to trigger again for the fresh reset counter
+            .remove(alertSentKey(netKey, cycle.start, 80))
+            .remove(alertSentKey(netKey, cycle.start, 95))
+            .apply()
+    }
+
+    @Synchronized
+    fun clearCycleReset(c: Context, netKey: String) {
+        prefs(c).edit()
+            .remove("reset_cycle_$netKey")
+            .remove("reset_date_$netKey")
+            .remove("reset_ts_$netKey")
+            .remove("reset_cycle_base_$netKey")
+            .remove("reset_today_base_$netKey")
+            .remove("reset_apps_base_$netKey")
+            .apply()
+    }
+
+    fun getEffectiveCycleTotal(c: Context, netKey: String, cycle: CycleInfo, today: LocalDate = LocalDate.now()): Long {
+        val raw = getTotalForPeriod(c, netKey, cycle.start, today)
+        if (!isResetActiveForCycle(c, netKey, cycle)) return raw
+        val base = prefs(c).getLong("reset_cycle_base_$netKey", 0L)
+        return (raw - base).coerceAtLeast(0L)
+    }
+
+    fun getEffectiveTodayTotal(c: Context, netKey: String, cycle: CycleInfo, today: LocalDate = LocalDate.now()): Long {
+        val raw = getTotalForPeriod(c, netKey, today, today)
+        if (!isResetActiveForCycle(c, netKey, cycle)) return raw
+        val resetDate = prefs(c).getString("reset_date_$netKey", null)
+        if (resetDate != today.toString()) return raw
+        val base = prefs(c).getLong("reset_today_base_$netKey", 0L)
+        return (raw - base).coerceAtLeast(0L)
+    }
+
+    fun getEffectiveCycleApps(c: Context, netKey: String, cycle: CycleInfo, today: LocalDate = LocalDate.now()): Map<Int, RxTx> {
+        val raw = getAppsForPeriod(c, netKey, cycle.start, today)
+        if (!isResetActiveForCycle(c, netKey, cycle)) return raw
+        val baseStr = prefs(c).getString("reset_apps_base_$netKey", null) ?: return raw
+        val baseJson = runCatching { JSONObject(baseStr) }.getOrNull() ?: return raw
+        val out = HashMap<Int, RxTx>()
+        for ((uid, cur) in raw) {
+            val arr = baseJson.optJSONArray(uid.toString())
+            val brx = arr?.optLong(0) ?: 0L
+            val btx = arr?.optLong(1) ?: 0L
+            val rx = (cur.rx - brx).coerceAtLeast(0L)
+            val tx = (cur.tx - btx).coerceAtLeast(0L)
+            if (rx > 0L || tx > 0L) out[uid] = RxTx(rx, tx)
+        }
+        return out
+    }
+
+    // -------------------------------------------------------------------------
+    // CUSTOM DATE RANGE FILTER PERSISTENCE
+    // -------------------------------------------------------------------------
+    fun filterFrom(c: Context): LocalDate {
+        val raw = prefs(c).getString("filter_from", null)
+        val today = LocalDate.now()
+        val parsed = raw?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        return if (parsed != null && !parsed.isAfter(today)) parsed else today.withDayOfMonth(1)
+    }
+
+    fun filterTo(c: Context): LocalDate {
+        val raw = prefs(c).getString("filter_to", null)
+        val today = LocalDate.now()
+        val parsed = raw?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        return if (parsed != null && !parsed.isAfter(today)) parsed else today
+    }
+
+    fun setFilterRange(c: Context, from: LocalDate, to: LocalDate) {
+        val start = if (from.isAfter(to)) to else from
+        val end = if (from.isAfter(to)) from else to
+        prefs(c).edit()
+            .putString("filter_from", start.toString())
+            .putString("filter_to", end.toString())
+            .apply()
+    }
+
+    /** Export readable CSV report of a given period (defaults to current cycle). */
+    fun buildCsvReport(
+        c: Context,
+        netKey: String,
+        fromOverride: LocalDate? = null,
+        toOverride: LocalDate? = null,
+        appNameFn: (Int) -> String
+    ): String {
         val cycle = Format.cycleInfo(renewalDay(c, netKey))
-        val apps = getAppsForPeriod(c, netKey, cycle.start, LocalDate.now())
-            .entries.sortedByDescending { it.value.total }
+        val from = fromOverride ?: cycle.start
+        val to = toOverride ?: LocalDate.now()
+        val apps = if (fromOverride == null && toOverride == null) {
+            getEffectiveCycleApps(c, netKey, cycle, to)
+        } else {
+            getAppsForPeriod(c, netKey, from, to)
+        }.entries.sortedByDescending { it.value.total }
         val sb = StringBuilder()
         sb.appendLine("WifiUsage Report - ${alias(c, netKey)}")
-        sb.appendLine("Cycle,${cycle.start},${cycle.end}")
+        sb.appendLine("Range,$from,$to")
         sb.appendLine("Quota GB,${quotaGb(c, netKey)}")
+        sb.appendLine("Total,${Format.bytesPlain(apps.sumOf { it.value.total })}")
         sb.appendLine()
         sb.appendLine("App,UID,Download Bytes,Upload Bytes,Total Bytes,Total Formatted")
         for ((uid, rt) in apps) {

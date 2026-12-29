@@ -40,6 +40,11 @@ private data class DashboardData(
     val prevCycleBytes: Long,
     val quotaGb: Double,
     val cycle: CycleInfo,
+    val resetTsMs: Long,
+    val filterFrom: LocalDate,
+    val filterTo: LocalDate,
+    val filterTotalBytes: Long,
+    val filterBars: List<BarPoint>,
     val chart7: List<BarPoint>,
     val chart30: List<BarPoint>,
     val topApps: List<AppUsageEntry>
@@ -643,7 +648,7 @@ class MainActivity : Activity() {
         val cycle = Format.cycleInfo(rDay, today)
         val quotaGb = Store.quotaGb(this, netKey)
 
-        val todayBytes = Store.getTotalForPeriod(this, netKey, today, today)
+        val todayBytes = Store.getEffectiveTodayTotal(this, netKey, cycle, today)
         val weekStart = today.minusDays(6)
         val monthStart = today.minusDays(29)
         val daily30Map = Store.getDailyTotals(this, netKey, monthStart, today)
@@ -657,10 +662,32 @@ class MainActivity : Activity() {
             BarPoint(d, Format.dayShortAr(d), daily30Map[d] ?: 0L)
         }
         val weekBytes = chart7.sumOf { it.value }
-        val cycleBytes = Store.getTotalForPeriod(this, netKey, cycle.start, today)
+        val cycleBytes = Store.getEffectiveCycleTotal(this, netKey, cycle, today)
         val prevCycleBytes = Store.getTotalForPeriod(this, netKey, cycle.prevStart, cycle.prevEnd)
+        val resetTsMs = Store.resetTimestampMs(this, netKey, cycle)
 
-        val topApps = Store.getAppsForPeriod(this, netKey, cycle.start, today)
+        val fFrom = Store.filterFrom(this)
+        val fTo = Store.filterTo(this)
+        val filterStart = if (fFrom.isAfter(fTo)) fTo else fFrom
+        val filterEnd = if (fFrom.isAfter(fTo)) fFrom else fTo
+        val filterSpanDays = java.time.temporal.ChronoUnit.DAYS.between(filterStart, filterEnd) + 1L
+        val filterTotalBytes = Store.getTotalForPeriod(this, netKey, filterStart, filterEnd)
+        val filterBars = if (filterSpanDays in 1L..62L) {
+            val map = if (!filterStart.isBefore(monthStart) && !filterEnd.isAfter(today)) {
+                daily30Map
+            } else {
+                Store.getDailyTotals(this, netKey, filterStart, filterEnd)
+            }
+            (0L until filterSpanDays).map { off ->
+                val day = filterStart.plusDays(off)
+                val lbl = if (filterSpanDays <= 7L) Format.dayShortAr(day) else "${day.dayOfMonth}"
+                BarPoint(day, lbl, map[day] ?: 0L)
+            }
+        } else {
+            emptyList()
+        }
+
+        val topApps = Store.getEffectiveCycleApps(this, netKey, cycle, today)
             .entries
             .map { AppUsageEntry(it.key, it.value.rx, it.value.tx) }
             .filter { it.total > 0L }
@@ -680,6 +707,11 @@ class MainActivity : Activity() {
             prevCycleBytes = prevCycleBytes,
             quotaGb = quotaGb,
             cycle = cycle,
+            resetTsMs = resetTsMs,
+            filterFrom = filterStart,
+            filterTo = filterEnd,
+            filterTotalBytes = filterTotalBytes,
+            filterBars = filterBars,
             chart7 = chart7,
             chart30 = chart30,
             topApps = topApps
@@ -751,6 +783,14 @@ class MainActivity : Activity() {
         heroTop.addView(netPill)
 
         heroTop.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        val resetChip = Ui.label(this, "تصفير", 12f, Color.WHITE, bold = true).apply {
+            background = Ui.pillBg(this@MainActivity, Color.parseColor("#2EFFFFFF"))
+            setPadding(Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 6), Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 6))
+            setOnClickListener { showResetCycleDialog(d.netKey) }
+        }
+        heroTop.addView(resetChip)
+        heroTop.addView(Ui.hSpace(this, 6))
+
         val quotaChip = Ui.label(
             this,
             if (d.quotaGb > 0.0) "الباقة: ${Format.gbValue(d.quotaGb)}" else "تحديد الباقة",
@@ -762,6 +802,25 @@ class MainActivity : Activity() {
         }
         heroTop.addView(quotaChip)
         hero.addView(heroTop)
+
+        if (d.resetTsMs > 0L) {
+            hero.addView(Ui.vSpace(this, 8))
+            val dtStr = formatTimestampShort(d.resetTsMs)
+            val resetBadge = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                background = Ui.pillBg(this@MainActivity, Color.parseColor("#29FFFFFF"))
+                setPadding(Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 5), Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 5))
+                setOnClickListener {
+                    confirmDialog("إلغاء التصفير؟", "العدّاد هيرجع يحسب إجمالي الدورة الكامل من يوم ${Format.shortDate(d.cycle.start)}.") {
+                        Store.clearCycleReset(this@MainActivity, d.netKey)
+                        renderDashboard()
+                    }
+                }
+            }
+            resetBadge.addView(Ui.label(this, "عدّاد مُصفّر منذ ${Format.ltr(dtStr)} · اضغط للإلغاء", 11f, Color.parseColor("#E0F2FE"), bold = true))
+            hero.addView(resetBadge)
+        }
 
         hero.addView(Ui.vSpace(this, 10))
 
@@ -940,6 +999,9 @@ class MainActivity : Activity() {
         }
         chartCard.addView(chartView)
         body.addView(chartCard, Ui.lpMatchWrap(bottomDp = 14, ctx = this))
+
+        // 5b. Custom Date Range Filter Card
+        body.addView(buildDateFilterCard(d), Ui.lpMatchWrap(bottomDp = 14, ctx = this))
 
         // 6. Top 5 Apps Card
         val appsCard = card(16, 20f)
@@ -1174,21 +1236,43 @@ class MainActivity : Activity() {
 
         // Period chips
         val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val periods = listOf("today" to "النهارده", "week" to "7 أيام", "cycle" to "الدورة", "prev" to "السابقة")
+        val periods = listOf(
+            "today" to "النهارده",
+            "week" to "7 أيام",
+            "cycle" to "الدورة",
+            "prev" to "السابقة",
+            "custom" to "مخصص"
+        )
         periods.forEachIndexed { idx, (key, title) ->
             val active = appsPeriod == key
-            chipRow.addView(Ui.label(this, title, 12.5f, if (active) Color.WHITE else p.textSecondary, bold = active).apply {
+            chipRow.addView(Ui.label(this, title, 11.5f, if (active) Color.WHITE else p.textSecondary, bold = active).apply {
                 gravity = Gravity.CENTER
                 background = if (active) Ui.pillBg(this@MainActivity, p.primary) else Ui.pillBg(this@MainActivity, p.card, p.border)
-                setPadding(Ui.dp(this@MainActivity, 12), Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 12), Ui.dp(this@MainActivity, 8))
+                setPadding(Ui.dp(this@MainActivity, 6), Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 6), Ui.dp(this@MainActivity, 8))
                 setOnClickListener {
                     appsPeriod = key
                     renderAppsTab()
                 }
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            if (idx < periods.lastIndex) chipRow.addView(Ui.hSpace(this, 6))
+            if (idx < periods.lastIndex) chipRow.addView(Ui.hSpace(this, 5))
         }
-        body.addView(chipRow, Ui.lpMatchWrap(bottomDp = 12, ctx = this))
+        body.addView(chipRow, Ui.lpMatchWrap(bottomDp = 10, ctx = this))
+
+        val curFrom = Store.filterFrom(this)
+        val curTo = Store.filterTo(this)
+        if (appsPeriod == "custom") {
+            val rangeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rangeRow.addView(datePill("من:", curFrom) { picked ->
+                Store.setFilterRange(this, picked, curTo)
+                renderAppsTab()
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            rangeRow.addView(Ui.hSpace(this, 8))
+            rangeRow.addView(datePill("إلى:", curTo) { picked ->
+                Store.setFilterRange(this, curFrom, picked)
+                renderAppsTab()
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            body.addView(rangeRow, Ui.lpMatchWrap(bottomDp = 10, ctx = this))
+        }
 
         // Search input
         val searchBox = LinearLayout(this).apply {
@@ -1225,13 +1309,14 @@ class MainActivity : Activity() {
         io.execute {
             val today = LocalDate.now()
             val cycle = Format.cycleInfo(Store.renewalDay(this, netKey), today)
-            val (from, to) = when (appsPeriod) {
-                "today" -> today to today
-                "week" -> today.minusDays(6) to today
-                "prev" -> cycle.prevStart to cycle.prevEnd
-                else -> cycle.start to today
+            val rawMap = when (appsPeriod) {
+                "today" -> Store.getAppsForPeriod(this, netKey, today, today)
+                "week" -> Store.getAppsForPeriod(this, netKey, today.minusDays(6), today)
+                "prev" -> Store.getAppsForPeriod(this, netKey, cycle.prevStart, cycle.prevEnd)
+                "custom" -> Store.getAppsForPeriod(this, netKey, curFrom, curTo)
+                else -> Store.getEffectiveCycleApps(this, netKey, cycle, today)
             }
-            val entries = Store.getAppsForPeriod(this, netKey, from, to)
+            val entries = rawMap
                 .entries
                 .map { AppUsageEntry(it.key, it.value.rx, it.value.tx) }
                 .filter { it.total > 0L }
@@ -1313,8 +1398,8 @@ class MainActivity : Activity() {
                 NetworkSummary(
                     key = k,
                     displayName = Store.alias(this, k),
-                    todayBytes = Store.getTotalForPeriod(this, k, today, today),
-                    cycleBytes = Store.getTotalForPeriod(this, k, cycle.start, today),
+                    todayBytes = Store.getEffectiveTodayTotal(this, k, cycle, today),
+                    cycleBytes = Store.getEffectiveCycleTotal(this, k, cycle, today),
                     quotaGb = Store.quotaGb(this, k),
                     renewalDay = rDay,
                     isSystem = k == Store.SYSTEM_KEY
@@ -1377,25 +1462,36 @@ class MainActivity : Activity() {
                     val cycleStr = if (quotaBytes > 0L) "${Format.bytes(ns.cycleBytes)} / ${Format.gbValue(ns.quotaGb)}" else Format.bytes(ns.cycleBytes)
                     infoRow.addView(Ui.label(this, cycleStr, 12.5f, p.textPrimary, bold = true))
                     c.addView(infoRow)
-                    c.addView(Ui.label(this, "يوم تجديد الباقة: ${ns.renewalDay} من كل شهر", 11.5f, p.textMuted))
+                    val nsCycle = Format.cycleInfo(ns.renewalDay, today)
+                    val resetTs = Store.resetTimestampMs(this, ns.key, nsCycle)
+                    val renewLine = if (resetTs > 0L) {
+                        "يوم التجديد: ${ns.renewalDay} • مُصفّر منذ ${Format.ltr(formatTimestampShort(resetTs))}"
+                    } else {
+                        "يوم تجديد الباقة: ${ns.renewalDay} من كل شهر"
+                    }
+                    c.addView(Ui.label(this, renewLine, 11.5f, if (resetTs > 0L) p.primary else p.textMuted))
 
                     c.addView(Ui.vSpace(this, 12))
                     val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                     if (!isActive) {
-                        actions.addView(Ui.button(this, "عرض في الرئيسية", p.primary, Color.WHITE, p, 12f, 0, 9, 12, 12.5f) {
+                        actions.addView(Ui.button(this, "عرض", p.primary, Color.WHITE, p, 12f, 0, 9, 12, 12.5f) {
                             Store.setActiveNet(this, ns.key)
                             currentTab = 0
                             renderNavBar()
                             renderCurrentTab()
                         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                        actions.addView(Ui.hSpace(this, 8))
+                        actions.addView(Ui.hSpace(this, 6))
                     }
-                    actions.addView(Ui.button(this, "تعديل الباقة", p.cardAlt, p.textPrimary, p, 12f, 0, 9, 12, 12.5f) {
+                    actions.addView(Ui.button(this, "تصفير", p.warningSoft, p.warning, p, 12f, 0, 9, 10, 12.5f) {
+                        showResetCycleDialog(ns.key)
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    actions.addView(Ui.hSpace(this, 6))
+                    actions.addView(Ui.button(this, "الباقة", p.cardAlt, p.textPrimary, p, 12f, 0, 9, 10, 12.5f) {
                         showNetworkConfigDialog(ns.key)
                     }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                     if (!ns.isSystem) {
-                        actions.addView(Ui.hSpace(this, 8))
-                        actions.addView(Ui.button(this, "حذف", p.dangerSoft, p.danger, p, 12f, 0, 9, 14, 12.5f) {
+                        actions.addView(Ui.hSpace(this, 6))
+                        actions.addView(Ui.button(this, "حذف", p.dangerSoft, p.danger, p, 12f, 0, 9, 12, 12.5f) {
                             confirmDialog("حذف سجل الشبكة؟", "هيتم حذف بيانات استهلاك ${Format.ltr(ns.displayName)} فقط.") {
                                 Store.clearNetwork(this, ns.key)
                                 renderNetworksTab()
@@ -1474,7 +1570,25 @@ class MainActivity : Activity() {
         quotaCard.addView(prRow2, Ui.lpMatchWrap(bottomDp = 10, ctx = this))
         quotaCard.addView(Ui.button(this, "تخصيص الباقة ويوم التجديد", p.accentSoft, p.primary, p, 12f, 0, 10, 14, 13.5f) {
             showNetworkConfigDialog(activeKey)
+        }, Ui.lpMatchWrap(bottomDp = 8, ctx = this))
+        quotaCard.addView(Ui.button(this, "إعادة الاستهلاك للصفر (الدورة الحالية)", p.warningSoft, p.warning, p, 12f, 0, 10, 14, 13.5f) {
+            showResetCycleDialog(activeKey)
         })
+        val activeCycle = Format.cycleInfo(curDay)
+        val activeResetTs = Store.resetTimestampMs(this, activeKey, activeCycle)
+        if (activeResetTs > 0L) {
+            quotaCard.addView(Ui.vSpace(this, 8))
+            quotaCard.addView(Ui.button(
+                this,
+                "إلغاء التصفير (مُصفّر منذ ${Format.ltr(formatTimestampShort(activeResetTs))})",
+                p.cardAlt, p.textSecondary, p, 12f, 0, 9, 12, 12.5f
+            ) {
+                confirmDialog("إلغاء التصفير؟", "العدّاد هيرجع يعرض استهلاك الدورة الكامل بدون حذف أي بيانات.") {
+                    Store.clearCycleReset(this, activeKey)
+                    renderSettingsTab()
+                }
+            })
+        }
         body.addView(quotaCard, Ui.lpMatchWrap(bottomDp = 12, ctx = this))
 
         // 2. Theme Selector Card
@@ -1586,7 +1700,7 @@ class MainActivity : Activity() {
         })
         about.addView(Ui.vSpace(this, 8))
         about.addView(Ui.label(this, "استهلاك الواي فاي", 15f, p.textPrimary, bold = true))
-        about.addView(Ui.label(this, Format.ltr("Version 2.1 (Build 4)"), 12f, p.textSecondary))
+        about.addView(Ui.label(this, Format.ltr("Version 2.2 (Build 5)"), 12f, p.textSecondary))
         body.addView(about)
 
         setContent(scroll)
@@ -1734,9 +1848,227 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun exportReport(netKey: String) {
+    private fun buildDateFilterCard(d: DashboardData): LinearLayout {
+        val c = card(16, 20f)
+        val spanDays = (java.time.temporal.ChronoUnit.DAYS.between(d.filterFrom, d.filterTo) + 1L).coerceAtLeast(1L)
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(Ui.label(this, "فلتر الأيام (من - إلى)", 15.5f, p.textPrimary, bold = true))
+        titleCol.addView(Ui.label(this, "احسب الاستهلاك لأي فترة تاريخية محددة", 11.5f, p.textSecondary))
+        head.addView(titleCol)
+        head.addView(Ui.label(this, "$spanDays يوم", 11.5f, p.primary, bold = true).apply {
+            background = Ui.pillBg(this@MainActivity, p.accentSoft)
+            setPadding(Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 4), Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 4))
+        })
+        c.addView(head)
+        c.addView(Ui.vSpace(this, 10))
+
+        // From / To Date Pickers
+        val pickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        pickRow.addView(datePill("من:", d.filterFrom) { picked ->
+            Store.setFilterRange(this, picked, d.filterTo)
+            renderDashboard()
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pickRow.addView(Ui.hSpace(this, 8))
+        pickRow.addView(datePill("إلى:", d.filterTo) { picked ->
+            Store.setFilterRange(this, d.filterFrom, picked)
+            renderDashboard()
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        c.addView(pickRow)
+        c.addView(Ui.vSpace(this, 8))
+
+        // Quick preset chips
+        val today = LocalDate.now()
+        val prevMonth = java.time.YearMonth.from(today).minusMonths(1)
+        val presets = listOf(
+            Triple("هذا الشهر", today.withDayOfMonth(1), today),
+            Triple("7 أيام", today.minusDays(6), today),
+            Triple("30 يوم", today.minusDays(29), today),
+            Triple("الشهر الماضي", prevMonth.atDay(1), prevMonth.atEndOfMonth())
+        )
+        val prRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        presets.forEachIndexed { idx, (lbl, pf, pt) ->
+            val active = d.filterFrom == pf && d.filterTo == pt
+            prRow.addView(Ui.label(this, lbl, 11f, if (active) Color.WHITE else p.textSecondary, bold = active).apply {
+                gravity = Gravity.CENTER
+                background = if (active) Ui.pillBg(this@MainActivity, p.primary) else Ui.pillBg(this@MainActivity, p.cardAlt)
+                setPadding(Ui.dp(this@MainActivity, 6), Ui.dp(this@MainActivity, 6), Ui.dp(this@MainActivity, 6), Ui.dp(this@MainActivity, 6))
+                setOnClickListener {
+                    Store.setFilterRange(this@MainActivity, pf, pt)
+                    renderDashboard()
+                }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (idx < presets.lastIndex) prRow.addView(Ui.hSpace(this, 5))
+        }
+        c.addView(prRow)
+        c.addView(Ui.vSpace(this, 10))
+
+        // Result summary box
+        val avgBytes = d.filterTotalBytes / spanDays
+        val peak = d.filterBars.maxByOrNull { it.value }
+        val resultBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.cardBg(this@MainActivity, p.accentSoft, 16f)
+            setPadding(Ui.dp(this@MainActivity, 14), Ui.dp(this@MainActivity, 12), Ui.dp(this@MainActivity, 14), Ui.dp(this@MainActivity, 12))
+        }
+        val totalCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
+        }
+        totalCol.addView(Ui.label(this, "إجمالي الفترة", 11.5f, p.textSecondary))
+        totalCol.addView(Ui.label(this, Format.bytes(d.filterTotalBytes), 22f, p.primary, bold = true, maxLines = 1))
+        resultBox.addView(totalCol)
+
+        val metaCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        metaCol.addView(Ui.label(this, "المتوسط: ${Format.bytes(avgBytes)} / يوم", 11.5f, p.textPrimary, bold = true, maxLines = 1))
+        if (peak != null && peak.value > 0L) {
+            metaCol.addView(Ui.label(this, "أعلى يوم: ${Format.shortDate(peak.date)} (${Format.bytes(peak.value)})", 11f, p.textSecondary, maxLines = 1))
+        }
+        resultBox.addView(metaCol)
+        c.addView(resultBox)
+
+        // Interactive bar chart for custom range
+        if (d.filterBars.size >= 2) {
+            c.addView(Ui.vSpace(this, 8))
+            val barInfoTv = Ui.label(this, "اضغط على أي عمود لمعرفة استهلاك اليوم", 11.5f, p.textSecondary)
+            c.addView(barInfoTv)
+            val rangeChart = BarChartView(this, p).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 165))
+                onBarSelected = { pt ->
+                    barInfoTv.text = "${Format.dayShortAr(pt.date)} (${formatDateDisplay(pt.date)}): ${Format.bytes(pt.value)}"
+                }
+            }
+            val peakIdx = d.filterBars.indices.maxByOrNull { d.filterBars[it].value } ?: d.filterBars.lastIndex
+            rangeChart.setData(d.filterBars, selectIdx = peakIdx, animate = false)
+            d.filterBars.getOrNull(peakIdx)?.let {
+                barInfoTv.text = "${Format.dayShortAr(it.date)} (${formatDateDisplay(it.date)}): ${Format.bytes(it.value)}"
+            }
+            c.addView(rangeChart)
+        }
+
+        c.addView(Ui.vSpace(this, 10))
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(Ui.button(this, "تطبيقات الفترة ←", p.primary, Color.WHITE, p, 12f, 0, 9, 12, 12.5f) {
+            appsPeriod = "custom"
+            currentTab = 1
+            renderNavBar()
+            renderCurrentTab()
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f))
+        btnRow.addView(Ui.hSpace(this, 8))
+        btnRow.addView(Ui.button(this, "مشاركة CSV", p.cardAlt, p.textPrimary, p, 12f, 0, 9, 12, 12.5f) {
+            exportReport(d.netKey, d.filterFrom, d.filterTo)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        c.addView(btnRow)
+        return c
+    }
+
+    private fun datePill(prefix: String, date: LocalDate, onPicked: (LocalDate) -> Unit): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = Ui.ripple(this@MainActivity, Ui.cardBg(this@MainActivity, p.cardAlt, 12f, p.border, 1f), p.ripple)
+            setPadding(Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 10), Ui.dp(this@MainActivity, 10))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { pickDate(date, onPicked) }
+            addView(Ui.label(this@MainActivity, "$prefix ", 12f, p.textSecondary))
+            addView(Ui.label(this@MainActivity, formatDateDisplay(date), 12.5f, p.primary, bold = true))
+        }
+    }
+
+    private fun formatDateDisplay(d: LocalDate): String =
+        Format.ltr(String.format(java.util.Locale.US, "%d-%d-%d", d.dayOfMonth, d.monthValue, d.year))
+
+    private fun formatTimestampShort(ms: Long): String {
+        val dt = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+        return String.format(java.util.Locale.US, "%d/%d %02d:%02d", dt.dayOfMonth, dt.monthValue, dt.hour, dt.minute)
+    }
+
+    private fun pickDate(initial: LocalDate, onPicked: (LocalDate) -> Unit) {
+        val dlg = DatePickerDialog(
+            this,
+            { _, y, m, d ->
+                val chosen = LocalDate.of(y, m + 1, d)
+                onPicked(chosen)
+            },
+            initial.year,
+            initial.monthValue - 1,
+            initial.dayOfMonth
+        )
+        dlg.datePicker.maxDate = System.currentTimeMillis()
+        dlg.show()
+    }
+
+    private fun showResetCycleDialog(netKey: String) {
+        val today = LocalDate.now()
+        val rDay = Store.renewalDay(this, netKey)
+        val cycle = Format.cycleInfo(rDay, today)
+        val isAlreadyReset = Store.isResetActiveForCycle(this, netKey, cycle)
+
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 14), Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 6))
+        }
+        wrap.addView(Ui.label(
+            this,
+            "هيتم تصفير عدّاد الدورة الحالية فقط لشبكة ${Format.ltr(Store.alias(this, netKey))} ليبدأ الحساب من 0.0 MB من اللحظة دي.\n\nكل السجل التاريخي القديم هيفضل محفوظ بالكامل عشان فلتر الأيام يفضل شغال بدقة.",
+            13.5f, p.textPrimary
+        ))
+        wrap.addView(Ui.vSpace(this, 10))
+        val updateRenewCb = CheckBox(this).apply {
+            text = "تغيير يوم تجديد الباقة ليوم النهارده (${today.dayOfMonth})"
+            setTextColor(p.textPrimary)
+            isChecked = false
+        }
+        wrap.addView(updateRenewCb)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("إعادة الاستهلاك للصفر")
+            .setView(wrap)
+            .setPositiveButton("تصفير الآن") { _, _ ->
+                if (io.isShutdown) return@setPositiveButton
+                io.execute {
+                    if (updateRenewCb.isChecked) {
+                        Store.setRenewalDay(this, netKey, today.dayOfMonth)
+                    }
+                    val targetCycle = Format.cycleInfo(Store.renewalDay(this, netKey), today)
+                    Store.resetCycleCounter(this, netKey, targetCycle, today)
+                    uiHandler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        ensureServiceRunning()
+                        Toast.makeText(this, "تم تصفير عدّاد الدورة الحالية ✓", Toast.LENGTH_SHORT).show()
+                        renderCurrentTab()
+                    }
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+        if (isAlreadyReset) {
+            builder.setNeutralButton("إلغاء التصفير") { _, _ ->
+                Store.clearCycleReset(this, netKey)
+                Toast.makeText(this, "رجع العدّاد لحساب الدورة الكامل", Toast.LENGTH_SHORT).show()
+                renderCurrentTab()
+            }
+        }
+        builder.show()
+    }
+
+    private fun exportReport(netKey: String, fromOverride: LocalDate? = null, toOverride: LocalDate? = null) {
+        if (io.isShutdown) return
         io.execute {
-            val csv = Store.buildCsvReport(this, netKey) { getAppMeta(it).label }
+            val csv = Store.buildCsvReport(this, netKey, fromOverride, toOverride) { getAppMeta(it).label }
             uiHandler.post {
                 val share = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
